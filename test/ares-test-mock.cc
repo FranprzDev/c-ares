@@ -6595,6 +6595,63 @@ TEST_F(LibraryTest, TcpAnswersOneByteReads)
   ares_destroy(chan);
 }
 
+// RFC 1035 section 4.2.2 prefixes every TCP message with its length, and
+// section 4.1.1 requires a 12-octet header.  A zero-length frame is therefore
+// never a DNS message.  UDP may deliver a 0-byte datagram, which is dropped;
+// the same length on TCP used to take that UDP path, leave the connection up,
+// and keep the query waiting until timeout.  A hostile server can stream such
+// frames to stall the query and keep ares_process() busy.
+TEST_F(LibraryTest, TcpZeroLengthFrameRejected)
+{
+  TcpFrameData    d;
+  ares_channel_t *chan = nullptr;
+
+  TcpFrameSetup(&chan, &d, 1);
+
+  d.stream.pending.clear();
+  d.stream.pending.push_back(0);
+  d.stream.pending.push_back(0);
+  d.stream.chunks.push_back(2);
+
+  ares_process_fd(chan, 100, ARES_SOCKET_BAD);
+
+  // The frame is consumed as a malformed TCP message: the connection is
+  // closed and the outstanding query is retried.  Ignoring the frame would
+  // leave the query in flight on the same connection with no callback.
+  EXPECT_EQ((size_t)1, d.sock.close_calls);
+  EXPECT_TRUE(d.stream.statuses.empty());
+  EXPECT_EQ((size_t)1, ares_queue_active_queries(chan));
+
+  ares_cancel(chan);
+  ares_destroy(chan);
+}
+
+// A valid answer that follows a zero-length TCP frame must not be accepted:
+// once the stream is known to be corrupt the connection cannot be trusted.
+TEST_F(LibraryTest, TcpZeroLengthFrameDoesNotSkipToNextAnswer)
+{
+  TcpFrameData    d;
+  ares_channel_t *chan = nullptr;
+  size_t          valid_len;
+
+  TcpFrameSetup(&chan, &d, 1);
+  valid_len = d.stream.pending.size();
+  ASSERT_GT(valid_len, (size_t)2);
+
+  d.stream.pending.insert(d.stream.pending.begin(), 2, 0);
+  d.stream.chunks.push_back(2 + valid_len);
+
+  ares_process_fd(chan, 100, ARES_SOCKET_BAD);
+
+  // Skipping the empty frame would deliver the following answer as ENODATA.
+  EXPECT_EQ((size_t)1, d.sock.close_calls);
+  EXPECT_TRUE(d.stream.statuses.empty());
+  EXPECT_EQ((size_t)1, ares_queue_active_queries(chan));
+
+  ares_cancel(chan);
+  ares_destroy(chan);
+}
+
 // The second route to the same freed connection, and the one that drove the
 // change from suppressing the idle sweep to deferring the notification:
 // reconfiguring the servers from the socket-state callback destroys the server

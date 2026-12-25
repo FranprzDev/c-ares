@@ -1199,8 +1199,15 @@ static ares_status_t process_answer(ares_channel_t      *channel,
     }
   }
 
-  /* UDP can have 0-byte messages, drop them to the ground */
+  /* UDP can have 0-byte messages, drop them to the ground.  TCP frames every
+   * message with a length (RFC 1035 section 4.2.2), and a DNS message is at
+   * least a 12-octet header (RFC 1035 section 4.1.1), so a zero-length TCP
+   * payload is never valid.  Dropping it would leave the connection open and
+   * the query waiting, which a server can repeat indefinitely. */
   if (alen == 0) {
+    if (conn->flags & ARES_CONN_FLAG_TCP) {
+      return ARES_EBADRESP;
+    }
     return ARES_SUCCESS;
   }
 
