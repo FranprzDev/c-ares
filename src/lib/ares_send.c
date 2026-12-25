@@ -43,14 +43,30 @@ static unsigned short generate_unique_qid(ares_channel_t *channel)
   return id;
 }
 
+/*! Is every query ID on the channel held by an outstanding query?
+ *
+ *  \param[in] channel  Initialized channel
+ *  \return ARES_TRUE if generate_unique_qid() would never return
+ */
+static ares_bool_t qids_exhausted(const ares_channel_t *channel)
+{
+  /* RFC 1035 section 4.1.1 gives the query ID 16 bits. */
+  return (ares_htable_szvp_num_keys(channel->queries_by_qid) >= 65536)
+           ? ARES_TRUE
+           : ARES_FALSE;
+}
+
 /* https://datatracker.ietf.org/doc/html/draft-vixie-dnsext-dns0x20-00 */
 static ares_status_t ares_apply_dns0x20(ares_channel_t    *channel,
                                         ares_dns_record_t *dnsrec)
 {
   ares_status_t status = ARES_SUCCESS;
   const char   *name   = NULL;
-  char          dns0x20name[256];
-  unsigned char randdata[256 / 8];
+  /* A name is at most 255 octets on the wire, but its presentation form
+   * escapes each non-printable/reserved octet as "\DDD" (4 chars), so a valid
+   * name can require up to ~4 bytes per octet here. */
+  char          dns0x20name[ARES_MAX_NAME_ESCAPED_LEN + 1];
+  unsigned char randdata[(ARES_MAX_NAME_ESCAPED_LEN + 8) / 8];
   size_t        len;
   size_t        remaining_bits;
   size_t        total_bits;
@@ -105,6 +121,12 @@ done:
   return status;
 }
 
+ares_bool_t ares_channel_refuses_silently(const ares_channel_t *channel)
+{
+  return (!channel->sys_up && channel->in_shutdown_refusal) ? ARES_TRUE
+                                                            : ARES_FALSE;
+}
+
 ares_status_t ares_send_nolock(ares_channel_t *channel, ares_server_t *server,
                                ares_send_flags_t        flags,
                                const ares_dns_record_t *dnsrec,
@@ -114,7 +136,7 @@ ares_status_t ares_send_nolock(ares_channel_t *channel, ares_server_t *server,
   ares_query_t      *query;
   ares_timeval_t     now;
   ares_status_t      status;
-  unsigned short     id          = generate_unique_qid(channel);
+  unsigned short     id;
   ares_dns_record_t *dnsrec_resp = NULL;
   char              *qcache_key  = NULL;
 
@@ -129,7 +151,9 @@ ares_status_t ares_send_nolock(ares_channel_t *channel, ares_server_t *server,
    * whose callback starts a replacement lookup on every invocation would
    * otherwise re-enter here from within the callback without bound and
    * exhaust the stack.  At that depth it is already past the contract
-   * ares_destroy(3) documents. */
+   * ares_destroy(3) documents.  Public lookup functions that allocate state for
+   * a request check ares_channel_refuses_silently() first, as nothing would
+   * release it after a silent refusal. */
   if (!channel->sys_up) {
     if (!channel->in_shutdown_refusal) {
       channel->in_shutdown_refusal = ARES_TRUE;
@@ -150,8 +174,13 @@ ares_status_t ares_send_nolock(ares_channel_t *channel, ares_server_t *server,
    * cache is actually on.  The send path may mutate query->query afterwards
    * -- the EDNS fallback strips its OPT record -- and a key derived from it
    * later would not match.  ares_init_options() always creates the cache
-   * object, so a zero maximum TTL is what "off" means. */
-  if (channel->qcache_max_ttl > 0) {
+   * object, so a zero maximum TTL is what "off" means.
+   *
+   * Only QUERY responses are cached.  The other opcodes are not identified by
+   * the question alone: an UPDATE (RFC 2136) also carries its prerequisites
+   * and changes in the update section. */
+  if (channel->qcache_max_ttl > 0 &&
+      ares_dns_record_get_opcode(dnsrec) == ARES_OPCODE_QUERY) {
     qcache_key = ares_qcache_calc_key(dnsrec);
     if (qcache_key == NULL) {
       callback(arg, ARES_ENOMEM, 0, NULL); /* LCOV_EXCL_LINE: OutOfMemory */
@@ -166,11 +195,38 @@ ares_status_t ares_send_nolock(ares_channel_t *channel, ares_server_t *server,
       /* ARES_SUCCESS means we retrieved the cache, anything else is a critical
        * failure, all result in termination */
       ares_free(qcache_key);
+      /* The cached record carries the ID of the original response; report
+       * this request's unique ID instead, as the network path does.
+       *
+       * A cache hit is still answered when every ID is held by an outstanding
+       * query; with that many in flight, many can be served from the cache.
+       * It then gets a random ID that some outstanding query also holds.
+       * That is harmless: a cache hit never enters queries_by_qid, so no
+       * answer or cancellation can be matched to it, and the record and *qid
+       * carry the same ID, which is all ares_getaddrinfo()'s
+       * terminate_retries() relies on to find its sibling query. */
+      if (dnsrec_resp != NULL) {
+        id = qids_exhausted(channel) ? ares_generate_new_id(channel->rand_state)
+                                     : generate_unique_qid(channel);
+        ares_dns_record_set_id(dnsrec_resp, id);
+        if (qid) {
+          *qid = id;
+        }
+      }
       callback(arg, status, 0, dnsrec_resp);
       ares_dns_record_destroy(dnsrec_resp);
       return status;
     }
   }
+
+  /* RFC 1035 section 4.1.1 gives the query ID 16 bits.  Once every ID is held
+   * by an outstanding query, generate_unique_qid() would never return. */
+  if (qids_exhausted(channel)) {
+    ares_free(qcache_key);
+    callback(arg, ARES_ENOMEM, 0, NULL);
+    return ARES_ENOMEM;
+  }
+  id = generate_unique_qid(channel);
 
   /* Allocate space for query and allocated fields. */
   query = ares_malloc(sizeof(ares_query_t));
@@ -260,12 +316,9 @@ ares_status_t ares_send_nolock(ares_channel_t *channel, ares_server_t *server,
     /* LCOV_EXCL_START: OutOfMemory */
     /* The query is already chained into all_queries, so a reentrant
      * ares_cancel() from the callback below would find it, run the
-     * application callback a second time for one lookup, and free it -- and
-     * the ares_free_query() here would then double-free.  Same ordering as
-     * ares_cancel() and ares_destroy(): unlink first, notify second. */
-    ares_detach_query(query);
-    callback(arg, ARES_ENOMEM, 0, NULL);
-    ares_free_query(query);
+     * application callback a second time for one lookup, and free it.  End it
+     * like any other query: unlink first, notify second. */
+    ares_finish_query(query, ARES_ENOMEM, 0, NULL);
     return ARES_ENOMEM;
     /* LCOV_EXCL_STOP */
   }
@@ -320,6 +373,7 @@ void ares_send(ares_channel_t *channel, const unsigned char *qbuf, int qlen,
 {
   ares_dns_record_t *dnsrec = NULL;
   ares_status_t      status;
+  ares_bool_t        refused;
   void              *carg = NULL;
 
   if (channel == NULL) {
@@ -329,6 +383,13 @@ void ares_send(ares_channel_t *channel, const unsigned char *qbuf, int qlen,
   /* Verify that the query is at least long enough to hold the header. */
   if (qlen < HFIXEDSZ || qlen >= (1 << 16)) {
     callback(arg, ARES_EBADQUERY, 0, NULL, 0);
+    return;
+  }
+
+  ares_channel_lock(channel);
+  refused = ares_channel_refuses_silently(channel);
+  ares_channel_unlock(channel);
+  if (refused) {
     return;
   }
 

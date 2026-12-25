@@ -25,6 +25,7 @@
  * SPDX-License-Identifier: MIT
  */
 #include "ares_private.h"
+#include <assert.h>
 
 /*! A queued socket-state notification.  Holds the descriptor and the state,
  *  never the connection, so a queued entry cannot outlive what it refers to.
@@ -197,6 +198,11 @@ void ares_conn_sock_state_cb_update(ares_conn_t            *conn,
   ares_channel_t       *channel = conn->server->channel;
   ares_sock_state_msg_t msg;
   ares_bool_t           changed = ARES_FALSE;
+
+  /* Only reached inside a deferred-callback scope: the notification queued
+   * below is delivered by its outermost ares_deferred_cb_leave(), and without
+   * one it would wait for whatever library call came next. */
+  assert(channel->deferred_cb_depth > 0);
 
   if ((conn->state_flags & ARES_CONN_STATE_CBFLAGS) != flags) {
     changed = ARES_TRUE;
@@ -506,6 +512,14 @@ ares_status_t ares_conn_flush(ares_conn_t *conn)
     }
 
     err = ares_conn_write(conn, data, data_len, &count);
+    if (err == ARES_CONN_ERR_NOBUFS && !(conn->flags & ARES_CONN_FLAG_TCP)) {
+      /* A queue below the socket dropped the datagram.  Linux reports this
+       * only with IP_RECVERR; macOS and the BSDs report it without any option.
+       * Treat it as sent, so the query's own timeout retries it instead of the
+       * connection and every query on it being torn down. */
+      err   = ARES_CONN_ERR_SUCCESS;
+      count = data_len;
+    }
     if (err != ARES_CONN_ERR_SUCCESS) {
       if (err != ARES_CONN_ERR_WOULDBLOCK) {
         status = ARES_ECONNREFUSED;
@@ -538,9 +552,9 @@ done:
       flags |= ARES_CONN_STATE_WRITE;
     }
 
-    /* If using TCP and not all data was written (partial write), that means
-     * we need to also wait on a write event */
-    if (conn->flags & ARES_CONN_FLAG_TCP && ares_buf_len(conn->out_buf)) {
+    /* If data remains queued (a partial TCP write or a UDP datagram the socket
+     * reported as would-block), we need to also wait on a write event */
+    if (ares_buf_len(conn->out_buf)) {
       flags |= ARES_CONN_STATE_WRITE;
     }
 
