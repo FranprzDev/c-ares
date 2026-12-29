@@ -1242,10 +1242,14 @@ static ares_status_t process_answer(ares_channel_t      *channel,
   ares_status_t      status;
   ares_bool_t        is_cached = ARES_FALSE;
 
-  /* A TCP frame can have a length of 0, drop it to the ground.  An empty UDP
-   * datagram was already dropped by the caller. */
+  /* An empty UDP datagram was already dropped by the caller, so only a TCP
+   * frame can get here with a length of 0.  TCP frames every message with a
+   * length (RFC 1035 section 4.2.2), and a DNS message is at least a 12-octet
+   * header (RFC 1035 section 4.1.1), so a zero-length TCP payload is never
+   * valid.  Dropping it would leave the connection open and the query waiting,
+   * which a server can repeat indefinitely. */
   if (alen == 0) {
-    return ARES_SUCCESS;
+    return ARES_EBADRESP;
   }
 
   /* Parse the response */
